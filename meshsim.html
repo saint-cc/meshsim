@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>MeshChat Protocol Simulator</title>
+<link rel="stylesheet" href="meshsim.css">
+</head>
+<body>
+<div id="boot-error" style="display:none;position:fixed;z-index:99;left:0;right:0;top:0;padding:10px 16px;background:#3a0c0c;color:#ffb0a0;font:12px 'Courier New',monospace;border-bottom:1px solid #a02020;white-space:pre-wrap"></div>
+<script>
+// Anything that goes wrong while loading shows up here instead of failing silently.
+(function () {
+  const box = document.getElementById("boot-error");
+  function show(msg) { box.style.display = "block"; box.textContent += (box.textContent ? "\n" : "") + msg; }
+  window.__bootShow = show;
+  window.addEventListener("error", function (e) {
+    if (e.target && e.target !== window && (e.target.src || e.target.href)) show("failed to load: " + (e.target.src || e.target.href));
+    else if (e.message === "Script error.") return;   // file:// hides details; the script reports its own error
+    else show(e.message + (e.filename ? "  (" + e.filename.split("/").pop() + ":" + e.lineno + ")" : ""));
+  }, true);
+  window.addEventListener("load", function () {
+    let started = false;
+    try { started = typeof sim !== "undefined" && !!sim.model; } catch (e) { /* binding exists but never got a value */ }
+    if (!started) show("meshsim did not start (see the first message above, or the browser console).");
+  });
+})();
+</script>
+
+<div id="header">
+  <h1>MESHCHAT SIM</h1>
+  <span id="hdr-stats">clients: 0  relays: 0  packets: 0</span>
+</div>
+
+<div id="main">
+  <div id="stats-col">
+    <div id="stats-header">STATS</div>
+    <div id="stats-body"></div>
+  </div>
+
+  <div id="canvas-wrap">
+    <canvas id="c"></canvas>
+  </div>
+
+  <div id="relay-col"></div>
+
+  <div id="slider-col">
+    <div class="section-label">TOPOLOGY</div>
+    <div class="ctrl-group">
+      <label>RELAYS <span class="val" id="val-relays">3</span></label>
+      <input type="range" id="sl-relays" min="2" max="16" step="1" value="3">
+    </div>
+    <div class="ctrl-group">
+      <label>CLIENTS <span class="val" id="val-clients">10</span></label>
+      <input type="range" id="sl-clients" min="2" max="2000" step="1" value="10">
+    </div>
+    <div class="ctrl-group">
+      <label>AVG CONTACTS <span class="val" id="val-contacts">4</span></label>
+      <input type="range" id="sl-contacts" min="1" max="16" step="1" value="4">
+    </div>
+    <div class="section-label">SIMULATION</div>
+    <div class="ctrl-group">
+      <label>SIM SPEED <span class="val" id="val-speed">400x</span></label>
+      <input type="range" id="sl-speed" min="0" max="100" step="1" value="52">
+    </div>
+    <div class="ctrl-group">
+      <label>MSG RATE (per client) <span class="val" id="val-msg">6/h</span></label>
+      <input type="range" id="sl-msg" min="0" max="60" step="1" value="6">
+    </div>
+    <div class="ctrl-group">
+      <label>RELAY CAPACITY <span class="val" id="val-capacity">12/min</span></label>
+      <input type="range" id="sl-capacity" min="120" max="1200" step="60" value="120">
+    </div>
+    <div class="ctrl-group">
+      <label>ONLINE (mean session) <span class="val" id="val-online">1h</span></label>
+      <input type="range" id="sl-online" min="0" max="720" step="5" value="60">
+    </div>
+    <div class="ctrl-group">
+      <label>OFFLINE (median gap) <span class="val" id="val-offline">1h</span></label>
+      <input type="range" id="sl-offline" min="1" max="1440" step="1" value="60">
+    <div class="hint" id="online-hint"></div>
+    </div>
+    <div class="section-label">MIGRATION</div>
+    <div class="ctrl-group">
+      <label>VOLUNTARY MOVES <span class="val" id="val-move">0.1/d</span></label>
+      <input type="range" id="sl-move" min="0" max="5" step="0.1" value="0.1">
+    </div>
+    <div class="ctrl-group">
+      <label>RELAY OUTAGES <span class="val" id="val-outage">0.0/d</span></label>
+      <input type="range" id="sl-outage" min="0" max="4" step="0.1" value="0">
+    </div>
+    <div class="ctrl-group">
+      <label>OUTAGE LENGTH <span class="val" id="val-outlen">30m</span></label>
+      <input type="range" id="sl-outlen" min="1" max="720" step="1" value="30">
+    </div>
+    <div class="ctrl-group">
+      <label>GIVE UP AFTER <span class="val" id="val-giveup">20m</span></label>
+      <input type="range" id="sl-giveup" min="0" max="240" step="5" value="20">
+    </div>
+    <div class="section-label">VARIANTS</div>
+    <label class="chk"><input type="checkbox" id="chk-drains"> extra drains (10m, 6h, 1d)</label>
+    <label class="chk"><input type="checkbox" id="chk-reciprocate"> re-announce on contact's move</label>
+    <div class="section-label">VIEW</div>
+    <div class="seg"><button id="view-keyspace" class="on" onclick="sim.setView('keyspace')">KEY SPACE</button><button id="view-cluster" onclick="sim.setView('cluster')">CLUSTER</button><button id="view-grid" onclick="sim.setView('grid')">GRID</button></div>
+    <div class="section-label">LOG</div>
+    <label class="chk"><input type="checkbox" id="chk-verbose"> verbose (every buffer / loss)</label>
+</div>
+<div id="slider-col">
+    <div class="section-label">EVOLVE</div>
+    <button class="ctrl-btn evolve" id="evolveBtn" onclick="sim.toggleEvolve()">▶ START EVOLVE</button>
+    <div class="ctrl-group">
+      <label>INTRODUCE <span class="val" id="val-introduce">0.2/d</span></label>
+      <input type="range" id="sl-introduce" min="0" max="2" step="0.05" value="0.2">
+    </div>
+    <div class="ctrl-group">
+      <label>ARRIVE <span class="val" id="val-arrive">10%/d</span></label>
+      <input type="range" id="sl-arrive" min="0" max="50" step="1" value="10">
+    </div>
+    <div class="ctrl-group">
+      <label>NEWCOMER ON OTHER RELAY <span class="val" id="val-arrivecross">5%</span></label>
+      <input type="range" id="sl-arrivecross" min="0" max="15" step="0.5" value="5">
+    </div>
+    <div class="ctrl-group">
+      <label>ANGRY AFTER <span class="val" id="val-angry">1h</span></label>
+      <input type="range" id="sl-angry" min="0" max="240" step="5" value="60">
+    </div>
+    <div class="ctrl-group">
+      <label>ANGRY: TRIES <span class="val" id="val-angrytries">3</span></label>
+      <input type="range" id="sl-angrytries" min="0" max="10" step="1" value="3">
+    </div>
+    <div class="ctrl-group">
+      <label>ANGRY: THEN STAY PUT <span class="val" id="val-angrypause">6h</span></label>
+      <input type="range" id="sl-angrypause" min="0" max="1440" step="5" value="360">
+      <div class="hint">after N angry moves a client gives up for this long</div>
+    </div>
+    <div class="ctrl-group">
+      <label>REPLY CHANCE <span class="val" id="val-reply">60%</span></label>
+      <input type="range" id="sl-reply" min="0" max="100" step="5" value="60">
+      <div class="hint">share of received messages that get an answer (after a few minutes)</div>
+    </div>
+    <div class="ctrl-group">
+      <label>WAIT AFTER N UNANSWERED <span class="val" id="val-patience">3</span></label>
+      <input type="range" id="sl-patience" min="0" max="10" step="1" value="3">
+      <div class="hint">messages to one contact without an answer before the sender stops writing to them (0 = never)</div>
+    </div>
+    <div class="ctrl-group">
+      <label>…THEN WAIT (median) <span class="val" id="val-patiencewait">3h</span></label>
+      <input type="range" id="sl-patiencewait" min="5" max="1440" step="5" value="180">
+      <div class="hint">a message from the contact ends the wait at once</div>
+    </div>
+    <div class="ctrl-group">
+      <label>MOVE TO A NEW RELAY <span class="val" id="val-selfhost">0%</span></label>
+      <input type="range" id="sl-selfhost" min="0" max="30" step="1" value="0">
+      <div class="hint">0 = clients only move to relays their contacts are on</div>
+    </div>
+    <div class="ctrl-group">
+      <label>SEEN POLL <span class="val" id="val-seenpoll">30s</span></label>
+      <input type="range" id="sl-seenpoll" min="0" max="120" step="5" value="30">
+      <div class="hint">sig:announce interval; 0 turns off the SEEN→restore path and backups</div>
+    </div>
+    <div class="ctrl-group">
+      <label>RESTORE: PENDING EXPIRES <span class="val" id="val-restorepending">never</span></label>
+      <input type="range" id="sl-restorepending" min="0" max="120" step="5" value="0">
+      <div class="hint">0 = a lost restore_req blocks that contact until a push arrives (as the client is today)</div>
+    </div>
+  </div>
+
+  <div id="info-panel">
+    <div id="info-top">
+      <strong>SELECT A NODE</strong>
+      <div style="color:var(--muted);font-size:9px">click any client or relay to inspect</div>
+    </div>
+
+    <div id="controls">
+
+      <button class="ctrl-btn" onclick="sim.sendFromSelected()">▶ SEND FROM SEL</button>
+
+      <button class="ctrl-btn migrate" onclick="sim.migrateSelected()">⇄ MIGRATE SELECTED</button>
+      <button class="ctrl-btn" onclick="sim.exodusSelected()">⇉ MASS EXODUS (its relay)</button>
+      <button class="ctrl-btn" onclick="sim.relayDownSelected()">⏻ RELAY DOWN (its relay)</button>
+      <button class="ctrl-btn" onclick="sim.killSelected()">✕ KILL RELAY (its relay)</button>
+      <button class="ctrl-btn" id="pauseBtn" onclick="sim.togglePause()">⏸ PAUSE</button>
+      <button class="ctrl-btn" id="churnBtn" onclick="sim.toggleChurn()">⏸ PAUSE CHURN</button>
+      <button class="ctrl-btn" onclick="sim.reset()">↺ RESET SIM</button>
+    </div>
+
+    <div id="legend">
+      <div class="legend-row"><div class="legend-dot" style="background:var(--online)"></div> client online</div>
+      <div class="legend-row"><div class="legend-dot" style="background:var(--muted)"></div> client offline</div>
+      <div class="legend-row"><div class="legend-sq"  style="background:var(--relay)"></div> relay server</div>
+      <div class="legend-row"><div class="legend-dot" style="background:var(--migrate)"></div> migrate notice (moving dot)</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#e8ffe8;flex-shrink:0"></div> traffic on a client↔relay line</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#ff6a50;flex-shrink:0"></div> …sent to a relay that is no longer theirs</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#c070ff;flex-shrink:0"></div> …via fallback (own relay)</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#40c8d8;flex-shrink:0"></div> restore handshake (live only)</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#204020;flex-shrink:0"></div> contact, both know relay</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#c07020;flex-shrink:0"></div> contact, one side stale</div>
+      <div class="legend-row"><div style="width:18px;height:2px;background:#a02020;flex-shrink:0"></div> contact, both stale</div>
+      <div class="legend-row"><div style="width:6px;height:12px;background:#ff9a30;flex-shrink:0"></div> relay buffer (max 200)</div>
+      <div class="legend-row"><div class="legend-dot" style="background:var(--online)"></div> new connection (intro)</div>
+      <div class="legend-row"><div class="legend-dot" style="background:var(--accent)"></div> new node arrives</div>
+    </div>
+  </div>
+
+  <div id="log-col">
+    <div class="log-section">
+      <div class="log-header">GOD LOG <span>global events</span></div>
+      <div class="log-body" id="god-log"></div>
+    </div>
+    <div class="log-section">
+      <div class="log-header">NODE LOG <span id="node-log-label">none selected</span></div>
+      <div class="log-body" id="node-log"></div>
+    </div>
+  </div>
+</div>
+
+<script src="sim-rng.js"></script>
+<script src="sim-model.js"></script>
+<script src="sim-render.js"></script>
+<script src="sim-ui.js"></script>
+</body>
+</html>
