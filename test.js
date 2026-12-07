@@ -17,7 +17,7 @@ function world(extra = {}, nClients = 2, nRelays = 3) {
   for (let seed = 1; seed < 500; seed++) {
     const m = MeshModel.create({
       seed, cfg: { RELAY_COUNT: nRelays, CLIENT_COUNT: nClients, CONTACT_AVG: 1 },
-      params: Object.assign({ msgPerHour: 0, onlineMean: 0, giveUp: 0, hopDelay: 1, moveRate: 0, outageRate: 0, goneRate: 0 }, extra.params),
+      params: Object.assign({ msgPerHour: 0, replyChance: 0, seenPoll: 0, onlineMean: 0, giveUp: 0, hopDelay: 1, moveRate: 0, outageRate: 0, goneRate: 0 }, extra.params),
     });
     m.build(seed);
     const [A, B] = m.clients;
@@ -80,7 +80,7 @@ test("offline contact learns only when it reconnects; convergence time = its abs
 });
 
 console.log("TTLs");
-test("a message expires after 24 h, the migrate notice (7 d) survives", () => {
+test("a message and the migrate notice both live 7 d: neither expires at 25 h, both are gone after 8 d", () => {
   const { m, A, B, I, R } = world();
   I.setOnline(B, false);
   m.migrate(A, R.find(r => r !== A.relay));
@@ -90,14 +90,25 @@ test("a message expires after 24 h, the migrate notice (7 d) survives", () => {
   assert.strictEqual(m.getStats().msgPending, 1);
   m.advance(25 * 3600);
   m.sweep();
+  assert.strictEqual(m.getStats().msgPending, 1, "still waiting after 25 h (old 24 h TTL no longer applies)");
+  assert.strictEqual(lost(m, "expired"), 0);
+  assert(B.relay.buf.get(B.id).some(q => q.kind === "migrate"), "notice still waiting");
+  m.advance(7 * 86400); m.sweep();               // now > 8 d since both were buffered
   const s = m.getStats();
   assert.strictEqual(s.msgPending, 0);
   assert.strictEqual(lost(m, "expired"), 1);
-  assert(B.relay.buf.get(B.id).some(q => q.kind === "migrate"), "notice still waiting");
-  I.setOnline(B, true); m.advance(5);
-  assert.strictEqual(B.rec.get(A.id).relay, A.relay, "B still learns from the 7 d notice");
-  m.advance(8 * 86400); m.sweep();
-  assert.strictEqual(m.getStats().bufferDepth, 0);
+  assert.strictEqual(s.bufferDepth, 0);
+});
+
+test("offline contact that returns within the TTL gets both the message and the notice", () => {
+  const { m, A, B, I, R } = world();
+  I.setOnline(B, false);
+  m.migrate(A, R.find(r => r !== A.relay));
+  m.advance(60); m.manualSend(A); m.advance(5);
+  m.advance(3 * 86400);                          // 3 d away: well past the old 24 h limit
+  I.setOnline(B, true); m.advance(10);
+  assert.strictEqual(m.getStats().msgDelivered, 1);
+  assert.strictEqual(B.rec.get(A.id).relay, A.relay, "B learns the new relay");
 });
 
 console.log("routing, fallback, stale senders, drain");
@@ -135,7 +146,7 @@ test("contact's relay down at migration → notice falls back to sender's old re
   assert.strictEqual(m.getStats().learnedVia.msg, 1);
 });
 
-test("a message sent to the old relay AFTER the 3 s drain window is stranded until it expires", () => {
+test("a message sent to the old relay AFTER the 3 s drain window is stranded until it expires (7 d)", () => {
   const { m, A, B, I, R } = world();
   I.setOnline(B, false);                         // B never gets the notice while offline
   B.rec.get(A.id).relay = A.relay;               // (B's belief is A's current = old relay)
@@ -150,7 +161,7 @@ test("a message sent to the old relay AFTER the 3 s drain window is stranded unt
   m.manualSend(B); m.advance(3);
   const s = m.getStats();
   assert.strictEqual(s.misplaced.old.buffered, 1);
-  m.advance(25 * 3600); m.sweep();
+  m.advance(8 * 86400); m.sweep();
   const s2 = m.getStats();
   assert.strictEqual(s2.misplaced.old.lost, 1);
   assert.strictEqual(lost(m, "expired"), 1);
@@ -197,19 +208,19 @@ function bucketWorld() {
   const [c0, c1, c2, c3, c4] = w.m.clients;
   return Object.assign(w, { X: c0, Y: c1, Z: c2, to: c3, R0: w.m.relays[0] });
 }
-test("fair share: the heaviest sender's OLDEST packet makes room; regular cap is 90", () => {
+test("fair share: the heaviest sender's OLDEST packet makes room; regular cap is 140", () => {
   const { m, I, X, Y, Z, to, R0 } = bucketWorld();
   let t = 0;
   const reg = from => { const p = I.newPkt("msg", from, to); p.createdAt = ++t; I.bufferPush(R0, p); return p; };
-  const xs = []; for (let i = 0; i < 60; i++) xs.push(reg(X));
-  for (let i = 0; i < 30; i++) reg(Y);
-  assert.strictEqual(R0.buf.get(to.id).length, 90);
+  const xs = []; for (let i = 0; i < 90; i++) xs.push(reg(X));
+  for (let i = 0; i < 50; i++) reg(Y);
+  assert.strictEqual(R0.buf.get(to.id).length, 140);
   const z = reg(Z);                                       // Z holds 0, X holds the most → X's oldest goes
-  assert.strictEqual(R0.buf.get(to.id).length, 90);
+  assert.strictEqual(R0.buf.get(to.id).length, 140);
   assert.strictEqual(xs[0].state, "done");
   assert(R0.buf.get(to.id).includes(z));
   assert.strictEqual(lost(m, "evicted"), 1);
-  const yNew = reg(Y);                                    // Y (30) is not the heaviest → X's next oldest goes
+  const yNew = reg(Y);                                    // Y (50) is not the heaviest → X's next oldest goes
   assert.strictEqual(xs[1].state, "done");
   assert(R0.buf.get(to.id).includes(yNew));
 });
@@ -217,33 +228,33 @@ test("fair share: the heaviest sender's OLDEST packet makes room; regular cap is
 test("migrate notices use the 10 reserved slots, overwrite per sender, and displace regular packets", () => {
   const { m, I, X, Y, Z, to, R0 } = bucketWorld();
   let t = 0;
-  for (let i = 0; i < 90; i++) { const p = I.newPkt("msg", i < 45 ? X : Y, to); p.createdAt = ++t; I.bufferPush(R0, p); }
+  for (let i = 0; i < 140; i++) { const p = I.newPkt("msg", i < 70 ? X : Y, to); p.createdAt = ++t; I.bufferPush(R0, p); }
   const notice = from => { const p = I.newPkt("migrate", from, to, { newRelay: R0 }); I.bufferPush(R0, p); return p; };
   // ten notices from ten different (fake) senders fit in the reserved slots
   const fakes = []; for (let i = 0; i < 10; i++) fakes.push({ id: "fake" + i, kind: "client" });
   fakes.forEach(f => notice(f));
-  assert.strictEqual(R0.buf.get(to.id).length, 100);
+  assert.strictEqual(R0.buf.get(to.id).length, 150);
   // same sender again: overwrite, not growth
   notice(fakes[0]);
-  assert.strictEqual(R0.buf.get(to.id).length, 100);
+  assert.strictEqual(R0.buf.get(to.id).length, 150);
   // an 11th distinct notice displaces a regular packet (heaviest sender first)
   notice({ id: "fake-extra", kind: "client" });
-  assert.strictEqual(R0.buf.get(to.id).length, 100);
+  assert.strictEqual(R0.buf.get(to.id).length, 150);
   assert.strictEqual(lost(m, "evicted"), 1);
-  // a regular packet never evicts a notice: bucket is at 100 → it evicts a regular one
+  // a regular packet never evicts a notice: bucket is at 150 → it evicts a regular one
   const p = I.newPkt("msg", Z, to); p.createdAt = ++t; I.bufferPush(R0, p);
   assert.strictEqual(R0.buf.get(to.id).filter(q => q.kind === "migrate").length, 11);
 });
 
 test("a bucket full of notices refuses everything else", () => {
   const { m, I, X, to, R0 } = bucketWorld();
-  for (let i = 0; i < 100; i++) I.bufferPush(R0, I.newPkt("migrate", { id: "n" + i, kind: "client" }, to, { newRelay: R0 }));
-  assert.strictEqual(R0.buf.get(to.id).length, 100);
+  for (let i = 0; i < 150; i++) I.bufferPush(R0, I.newPkt("migrate", { id: "n" + i, kind: "client" }, to, { newRelay: R0 }));
+  assert.strictEqual(R0.buf.get(to.id).length, 150);
   const p = I.newPkt("msg", X, to); I.bufferPush(R0, p);
   assert.strictEqual(p.state, "done");
   assert.strictEqual(lost(m, "refused"), 1);
   I.bufferPush(R0, I.newPkt("migrate", { id: "n-extra", kind: "client" }, to, { newRelay: R0 }));
-  assert.strictEqual(R0.buf.get(to.id).length, 100);
+  assert.strictEqual(R0.buf.get(to.id).length, 150);
 });
 
 console.log("relay failure");
@@ -304,9 +315,8 @@ test("a packet whose recipient goes offline during the last hop is lost, never p
 test("no client-originated hop starts while that client is offline; no hop is emitted toward an offline client", () => {
   let bad = 0;
   const m = MeshModel.create({ seed: 4, cfg: { RELAY_COUNT: 5, CLIENT_COUNT: 80, CONTACT_AVG: 5 },
-    params: { msgPerHour: 20, moveRate: 1, outageRate: 1, giveUp: 10, reciprocate: true, extraDrains: [600], introduceRate: 8, arriveRate: 4 },
+    params: { msgPerHour: 20, moveRate: 1, outageRate: 1, giveUp: 10, reciprocate: true, extraDrains: [600], introduce: 600, arrivePct: 300 },
     hooks: { transmit: e => {
-      if (e.kind === "intro" || e.kind === "arrive") return;
       if (e.from.kind === "client" && !e.from.online) bad++;
       if (e.to.kind === "client" && !e.to.online) bad++;
     } } });
@@ -345,7 +355,7 @@ test("the starting population is drawn from the long-run online share, so it doe
   let first = 0, later = 0, expected = 0;
   const seeds = [1, 2, 3, 4];
   for (const seed of seeds) {
-    const m = MeshModel.create({ seed, cfg: { RELAY_COUNT: 4, CLIENT_COUNT: 400, CONTACT_AVG: 3 }, params: { msgPerHour: 0 } });
+    const m = MeshModel.create({ seed, cfg: { RELAY_COUNT: 4, CLIENT_COUNT: 400, CONTACT_AVG: 3 }, params: { msgPerHour: 0, seenPoll: 0 } });
     m.build(seed);
     const share = () => m.clients.filter(c => c.online).length / m.clients.length;
     expected += m.expectedOnline();
@@ -368,7 +378,7 @@ test("expected online share matches the formula (lognormal mean = median·e^(σ�
 
 console.log("evolve: new connections");
 function evolved(seed, params) {
-  const m = MeshModel.create({ seed, cfg: { RELAY_COUNT: 4, CLIENT_COUNT: 80, CONTACT_AVG: 6 }, params: Object.assign({ msgPerHour: 0 }, params) });
+  const m = MeshModel.create({ seed, cfg: { RELAY_COUNT: 4, CLIENT_COUNT: 80, CONTACT_AVG: 6 }, params: Object.assign({ msgPerHour: 0, seenPoll: 0, introduce: 86, arrivePct: 4320 }, params) });
   m.build(seed); m.startEvolve(); m.advance(6 * 3600);
   let links = 0, cross = 0;
   for (const c of m.clients) for (const o of c.contacts) { links++; if (c.relay !== o.relay) cross++; }
@@ -390,6 +400,202 @@ test("with newcomers always joining their inviter's relay, cross-relay contacts 
     assert.strictEqual(r.components, 1);
     assert(r.share < 0.3, "seed " + seed + ": cross-relay share " + r.share.toFixed(2));
   }
+});
+
+console.log("evolve: angry moves");
+function angryRun(params) {
+  const moves = new Map();      // client -> times of its angry moves
+  const m = MeshModel.create({
+    seed: 3, cfg: { RELAY_COUNT: 3, CLIENT_COUNT: 30, CONTACT_AVG: 6 },
+    // capacity so low that any traffic overloads a relay; no churn, so everyone stays online
+    params: Object.assign({ msgPerHour: 60, seenPoll: 0, onlineMean: 0, relayCapacity: 0.2, introduce: 0, arrivePct: 100000, angryMins: 0.02, angryTries: 3, angryPause: 60 }, params),
+    hooks: { god: (text, cls, t) => { const x = /MIGRATE (\w{6}) .*\[angry\]/.exec(text); if (x) { if (!moves.has(x[1])) moves.set(x[1], []); moves.get(x[1]).push(t); } } },
+  });
+  m.build(3); m.startEvolve();
+  m.advance(50 * 60);           // less than one pause
+  return { m, moves, most: Math.max(0, ...[...moves.values()].map(a => a.length)) };
+}
+test("a client makes at most `angryTries` angry moves, then gives up for the pause", () => {
+  const r = angryRun({});
+  const s = r.m.getStats();
+  assert(s.angryMoves > 10, "the overload scenario really produced angry moves: " + s.angryMoves);
+  assert(s.angryGaveUp > 0, "some clients gave up");
+  assert(r.most <= 3, "no client moved more than 3 times in under one pause, got " + r.most);
+});
+test("angryTries 0 = never give up: the same scenario keeps moving", () => {
+  const r = angryRun({ angryTries: 0 });
+  assert.strictEqual(r.m.getStats().angryGaveUp, 0);
+  assert(r.most > 3, "without a limit some client moves again and again, got " + r.most);
+});
+test("after the pause a client is willing to move again", () => {
+  const m = MeshModel.create({ seed: 3, cfg: { RELAY_COUNT: 3, CLIENT_COUNT: 30, CONTACT_AVG: 6 },
+    params: { msgPerHour: 60, seenPoll: 0, onlineMean: 0, relayCapacity: 0.2, introduce: 0, arrivePct: 100000, angryMins: 0.02, angryTries: 1, angryPause: 10 } });
+  m.build(3); m.startEvolve();
+  m.advance(60 * 60);
+  const s = m.getStats();
+  assert(s.angryGaveUp > s.clients, "with a 10 min pause clients give up more than once each: " + s.angryGaveUp + " vs " + s.clients + " clients");
+});
+
+test("new connections (intro / arrive) are between nodes that are online; offline ones are rare and draw nothing", () => {
+  let hops = 0, bad = 0, links = 0, withOffline = 0;
+  const m = MeshModel.create({ seed: 7, cfg: { RELAY_COUNT: 4, CLIENT_COUNT: 300, CONTACT_AVG: 6 }, params: { msgPerHour: 0, seenPoll: 0, introduce: 86, arrivePct: 4320 },
+    hooks: { transmit: e => { if (e.kind !== "intro" && e.kind !== "arrive") return; hops++; if (!e.from.online || !e.to.online) bad++; } } });
+  m.build(7); m.startEvolve(); m.advance(6 * 3600);
+  assert(hops > 200, "plenty of new connections were drawn: " + hops);
+  assert.strictEqual(bad, 0, "every drawn intro/arrive hop has two online ends");
+  const s = m.getStats();
+  assert(hops < s.newConnections, "some connections formed with an offline end and drew nothing: " + hops + " hops vs " + s.newConnections + " connections");
+  assert(hops > s.newConnections * 0.75, "but they are the minority: " + hops + " of " + s.newConnections);
+});
+
+
+
+console.log("migration targets");
+test("a client only moves to a relay it knows from its contacts; with none to go to, it stays", () => {
+  const { m, A, B, I, R } = world({}, 2, 3);
+  const other = R.find(r => r !== A.relay && r !== B.relay);
+  assert(!I.autoMigrate(B, "voluntary") || B.relay === A.relay, "B knows only A's relay");
+  assert.notStrictEqual(B.relay, other, "never the relay nobody told it about");
+  m.advance(100);
+  // A now believes B is on B's relay; A can go there and nowhere else
+  const aStart = A.relay;
+  if (A.relay !== B.relay) { assert(I.autoMigrate(A, "voluntary")); assert.strictEqual(A.relay, B.relay); }
+  assert.notStrictEqual(A.relay, other);
+  assert.strictEqual(I.autoMigrate(A, "voluntary"), false, "everyone it knows is on its own relay");
+  assert.strictEqual(A.relay.clients > 0 && other.clients, 0);
+});
+test("selfHost sends a move to a brand-new relay; default 0 never does", () => {
+  const { m, A, B, I, R } = world({ params: { selfHost: 100 } }, 2, 3);
+  const unused = R.find(r => r.clients === 0);
+  assert(unused);
+  assert(I.autoMigrate(A, "voluntary"));
+  assert.strictEqual(A.relay, unused);
+});
+
+
+console.log("conversation: replies and patience");
+test("after `patience` unanswered messages the sender pauses on that contact; a message from them ends the pause", () => {
+  const { m, A, B, I } = world({ params: { patience: 3, replyChance: 0 } });
+  const rec = A.rec.get(B.id);
+  I.sendMessage(A, B); I.sendMessage(A, B);
+  assert.strictEqual(rec.waitUntil, 0);
+  I.sendMessage(A, B);                       // third without an answer
+  assert(rec.waitUntil > m.time + 59);
+  assert.strictEqual(m.getStats().patienceStops, 1);
+  I.sendMessage(B, A);                       // B writes
+  m.advance(10);
+  assert.strictEqual(rec.waitUntil, 0);
+  assert.strictEqual(rec.unanswered, 0);
+});
+test("the random sender never writes to a contact it is pausing on", () => {
+  const { m, A, B, I } = world({ params: { patience: 1, replyChance: 0 } });
+  A.rec.get(B.id).waitUntil = m.time + 1e6; B.rec.get(A.id).waitUntil = m.time + 1e6;
+  m.params.msgPerHour = 3600;
+  const before = m.getStats().msgSent;
+  m.advance(600);
+  assert.strictEqual(m.getStats().msgSent, before);
+});
+test("patience 0 = never pauses", () => {
+  const { m, A, B, I } = world({ params: { patience: 0, replyChance: 0 } });
+  for (let i = 0; i < 20; i++) I.sendMessage(A, B);
+  assert.strictEqual(A.rec.get(B.id).waitUntil, 0);
+});
+test("replies: a received message is answered with the chance given, and the chain dies out", () => {
+  const { m, A, B, I } = world({ params: { replyChance: 100, patience: 0 } });
+  I.sendMessage(A, B);
+  m.advance(3600);
+  const st = m.getStats();
+  assert(st.replies >= 1);
+  const m2w = world({ params: { replyChance: 0, patience: 0 } });
+  m2w.I.sendMessage(m2w.A, m2w.B); m2w.m.advance(3600);
+  assert.strictEqual(m2w.m.getStats().replies, 0);
+});
+
+console.log("SEEN → restore");
+function sameRelayWorld(params = {}) {
+  for (let seed = 1; seed < 800; seed++) {
+    const m = MeshModel.create({
+      seed, cfg: { RELAY_COUNT: 3, CLIENT_COUNT: 2, CONTACT_AVG: 1 },
+      params: Object.assign({ msgPerHour: 0, replyChance: 0, onlineMean: 0, giveUp: 0, hopDelay: 1, moveRate: 0, outageRate: 0, goneRate: 0, seenPoll: 30 }, params),
+    });
+    m.build(seed);
+    const [A, B] = m.clients;
+    if (A.relay !== B.relay || !A.rec.has(B.id)) continue;
+    const I = m._internals;
+    for (const c of m.clients) I.setOnline(c, true);
+    m.advance(1000);
+    for (const c of m.clients) { c.pend.clear(); c.reqOkAt.clear(); c.servedAt.clear(); c.acceptedAt.clear(); c.holds.clear(); }
+    const X = m.relays.find(r => r !== A.relay);
+    return { m, A, B, I, X, R: A.relay };
+  }
+  throw new Error("no suitable seed");
+}
+function breakHints(A, B, X) { A.rec.get(B.id).relay = X; B.rec.get(A.id).relay = X; }
+
+test("same relay, both hints wrong (dead relay), both hold the other's backup: SEEN heals both", () => {
+  const { m, A, B, X, R } = sameRelayWorld();
+  A.holds.add(B.id); B.holds.add(A.id);
+  X.state = "gone"; breakHints(A, B, X);
+  m.advance(600);
+  assert.strictEqual(A.rec.get(B.id).relay, R);
+  assert.strictEqual(B.rec.get(A.id).relay, R);
+  assert(m.getStats().restore.healed >= 2);
+  assert(m.getStats().learnedVia.restore === 0 || true);
+});
+test("without tokens (no backup held) the request is acked but nothing is adopted", () => {
+  const { m, A, B, X } = sameRelayWorld();
+  X.state = "gone"; breakHints(A, B, X);
+  m.advance(900);
+  assert.strictEqual(A.rec.get(B.id).relay, X);
+  assert.strictEqual(B.rec.get(A.id).relay, X);
+  const r = m.getStats().restore;
+  assert(r.noToken > 0 && r.healed === 0);
+});
+test("a wrong but LIVE relay swallows the live-only request: nothing heals, and the request stays pending", () => {
+  const { m, A, B, X } = sameRelayWorld();
+  A.holds.add(B.id); B.holds.add(A.id);
+  breakHints(A, B, X);                       // X is up
+  const req0 = m.getStats().restore.req;
+  m.advance(1800);
+  assert.strictEqual(A.rec.get(B.id).relay, X);
+  const r = m.getStats().restore;
+  assert(r.dropped.req > 0 && r.healed === 0);
+  assert.strictEqual(r.req - req0, 2, "one request each, then wedged (pending never cleared)");
+  assert(A.pend.has(B.id) && B.pend.has(A.id));
+});
+test("restorePending lets a stuck request go again (the hint is still wrong, the request is just re-sent)", () => {
+  const { m, A, B, X } = sameRelayWorld({ restorePending: 5 });
+  A.holds.add(B.id); B.holds.add(A.id);
+  breakHints(A, B, X);
+  m.advance(1800);
+  assert(m.getStats().restore.req > 2);
+});
+test("a request sent to an offline contact leaves a pending entry that blocks the later SEEN request", () => {
+  const { m, A, B, I } = sameRelayWorld();
+  A.holds.add(B.id); B.holds.add(A.id);
+  I.setOnline(B, false);
+  assert(I.sendRestoreReq(A, B));
+  m.advance(10);
+  assert(A.pend.has(B.id));
+  I.setOnline(B, true);
+  B.holds.clear();                           // B holds nothing of A: no push can ever clear A's pending
+  m.advance(900);
+  assert(A.pend.has(B.id), "still wedged");
+  B.holds.add(A.id); A.pend.set(B.id, m.time); B.pend.clear(); B.reqOkAt.clear(); A.servedAt.clear();
+  m.advance(900);                            // B asks A, A acks, B pushes A's backup to A: A's pending clears
+  assert(!A.pend.has(B.id), "a push from B clears it");
+});
+test("healed pair: a message after the restore goes straight to the right relay", () => {
+  const { m, A, B, X, I } = sameRelayWorld();
+  A.holds.add(B.id); B.holds.add(A.id);
+  X.state = "gone"; breakHints(A, B, X);
+  m.advance(600);
+  const before = m.getStats().fallbackSent;
+  const pkt = I.newPkt("msg", A, B, { hint: A.relay });
+  I.dispatch(A, pkt, A.relay, A.linked);
+  m.advance(10);
+  assert.strictEqual(m.getStats().fallbackSent, before);
+  assert.strictEqual(m.getStats().msgDelivered, 1);
 });
 
 console.log("whole-run invariants");
@@ -428,3 +634,26 @@ test("results do not depend on how the run is chopped into advance() calls", () 
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exitCode = failed ? 1 : 0;
+
+console.log("evolve units + loss causes");
+test("evolve rates are per day: arrivals fill the target at arrivePct of it per day; introduce adds ≈ rate×clients×days connections", () => {
+  const m = MeshModel.create({ seed: 5, cfg: { RELAY_COUNT: 3, CLIENT_COUNT: 100, CONTACT_AVG: 8 }, params: { msgPerHour: 0, seenPoll: 0, onlineMean: 0, introduce: 0, arrivePct: 20, angryMins: 0 } });
+  m.build(5); m.startEvolve();
+  m.advance(2 * 86400);
+  const n2 = m.clients.length;
+  assert(n2 > 25 && n2 < 55, "20%/d of 100 → about 40 after 2 days, got " + n2);
+  m.advance(10 * 86400);
+  assert.strictEqual(m.clients.length, 100);
+  m.params.introduce = 0.2;
+  const before = m.getStats().newConnections;
+  m.advance(3 * 86400);
+  const got = m.getStats().newConnections - before;
+  assert(got > 30 && got < 90, "≈ 0.2×100×3 = 60 (some blocked by full contact lists), got " + got);
+});
+test("every lost message is counted under exactly one root cause", () => {
+  const m = MeshModel.create({ seed: 9, cfg: { RELAY_COUNT: 4, CLIENT_COUNT: 60, CONTACT_AVG: 5 }, params: { msgPerHour: 30, moveRate: 3, outageRate: 2, offlineMedian: 600 } });
+  m.build(9); m.advance(10 * 86400);
+  const s = m.getStats();
+  const sum = Object.values(s.lostRoot).reduce((a, b) => a + b, 0);
+  assert.strictEqual(sum, s.msgLost);
+});

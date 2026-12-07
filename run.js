@@ -28,7 +28,15 @@
 //              move (RELAY ignored, ARG = how many random clients migrate [5])
 //   Variants   --extra-drains T,T,..   extra drains of the old relay after commit
 //              --reciprocate           re-announce own recent migration on learning a contact's
-//   Evolve     --evolve  --introduce P [8]  --arrive P [4]  --arrive-cross P [60]  --angry P [5]
+//   Evolve     --evolve  --introduce N [0.2]  new connections per client per day
+//              --arrive P [10]  new nodes per day, % of the target client count   --arrive-cross P [60]
+//              --angry M [60]  minutes until a client on an overloaded relay moves (0 = never)
+//              --angry-tries N [3]  angry moves before a client gives up (0 = never)
+//              --angry-pause T [6h]  how long it then stays put
+//   Chat       --reply P [60]  % of received messages answered   --patience N [3]  unanswered messages before the sender pauses (0 = never)
+//              --patience-wait T [3h]  median pause
+//   Moves      --self-host P [0]  % of moves to a brand-new relay (default: only relays known from contacts)
+//   SEEN/restore  --seen-poll S [30]  announce interval, 0 = off   --restore-pending T [never]  re-send a stuck restore_req after T
 //   Other      --hop T [1s]  --seed N [1]  --runs K [1]  --time T [1d]
 //              --log FILE  --log-level 1|2 [1]  --check  --json  --detail
 // ═══════════════════════════════════════
@@ -51,7 +59,7 @@ for (let i = 0; i < argv.length; i++) {
   else { console.error(`missing value for --${k}`); process.exit(2); }
 }
 if (opt.help) {
-  console.log(fs.readFileSync(__filename, "utf8").split("\n").slice(2, 42).map(l => l.replace(/^\/\/ ?/, "")).join("\n"));
+  console.log(fs.readFileSync(__filename, "utf8").split("\n").slice(2, 40).map(l => l.replace(/^\/\/ ?/, "")).join("\n"));
   process.exit(0);
 }
 
@@ -79,6 +87,9 @@ const events = (opt.event || []).map(s => {
 const cfg = { RELAY_COUNT: num("relays", 3), CLIENT_COUNT: num("clients", 50), CONTACT_AVG: num("contacts", 4) };
 const params = {
   msgPerHour:    num("msg-per-hour", 6),
+  replyChance:   num("reply", 60),
+  patience:      num("patience", 3),
+  patienceWait:  durOr("patience-wait", 10800) / 60,
   relayCapacity: num("capacity", 6),
   onlineMean:    durOr("online-mean", 7200) / 60,
   offlineMedian: durOr("offline-median", 3600) / 60,
@@ -89,10 +100,15 @@ const params = {
   outageMean:    durOr("outage-mean", 1800) / 60,
   goneRate:      num("gone-rate", 0),
   giveUp:        durOr("give-up", 1200) / 60,
-  introduceRate: num("introduce", 8),
-  arriveRate:    num("arrive", 4),
+  introduce:     num("introduce", 0.2),
+  arrivePct:     num("arrive", 10),
   arriveCross:   num("arrive-cross", 60),
-  angryRate:     num("angry", 5),
+  angryMins:     num("angry", 60),
+  selfHost:      num("self-host", 0),
+  angryTries:    num("angry-tries", 3),
+  angryPause:    durOr("angry-pause", 21600) / 60,
+  seenPoll:      num("seen-poll", 30),
+  restorePending: durOr("restore-pending", 0) / 60,
   extraDrains:   opt["extra-drains"] ? String(opt["extra-drains"]).split(",").map(x => dur(x, "--extra-drains")) : [],
   reciprocate:   !!opt.reciprocate,
 };
@@ -192,13 +208,17 @@ if (opt.json) {
     console.log(`\ndetail (seed ${r.seed}):`);
     console.log(`  messages   sent ${r.msgSent}  delivered ${r.msgDelivered}  lost ${r.msgLost}  pending ${r.msgPending}  in flight ${r.msgInflight}`);
     console.log(`  lost by    ${Object.entries(r.lostBy).map(([k, v]) => `${k} ${v}`).join(", ") || "—"}`);
+    console.log(`  lost cause ${Object.entries(r.lostRoot).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(", ") || "—"}`);
+    console.log(`  chat       ${r.replies} replies, ${r.patienceStops} times a sender paused after ${params.patience} unanswered (reply ${params.replyChance}%, wait ~${fmtDur(params.patienceWait * 60)})`);
     console.log(`  latency    mean ${D(r.latMean)}  p50 ${D(r.latP50)}  p95 ${D(r.latP95)}`);
     console.log(`  relay load mean ${(r.loadMean * 100).toFixed(0)}%  max ${(r.loadMax * 100).toFixed(0)}% at end  (capacity ${params.relayCapacity} pkts/min)`);
     console.log(`  fallback   ${r.fallbackSent} sends took the sender's own relay (contact's relay unreachable)`);
     const m = r.misplaced;
     console.log(`  misplaced  at old relay: ${m.old.buffered} buffered, ${m.old.delivered} collected, ${m.old.lost} lost   |   elsewhere: ${m.other.buffered} buffered, ${m.other.delivered} delivered, ${m.other.lost} lost`);
+    if (opt.evolve) console.log(`  angry      ${r.angryMoves} angry moves, ${r.angryGaveUp} clients gave up (tries ${params.angryTries}, pause ${fmtDur(params.angryPause * 60)})`);
+    { const q = r.restore, d = q.dropped; console.log(`  restore    seen ${q.seen}  req ${q.req}  healed ${q.healed}  refreshed ${q.refreshed}  | no token ${q.noToken}  no backup ${q.noBackup}  cooldown ${q.cooldown}  dropped(req/ack/push) ${d.req}/${d.ack}/${d.push}  pushes ${q.push}→${q.fulfilled} ok  stuck pending ${r.restorePending}  backups ${q.backups}`); }
     console.log(`  migrations ${r.migrations}  converged ${r.convDone}  superseded ${r.convSuperseded}  still open ${r.convOpen} (${r.convOpenObservers} observers)`);
-    console.log(`  learned via (stale belief corrected)  migrate ${r.learnedVia.migrate}  msg ${r.learnedVia.msg}  ack ${r.learnedVia.ack}`);
+    console.log(`  learned via (stale belief corrected)  migrate ${r.learnedVia.migrate}  msg ${r.learnedVia.msg}  ack ${r.learnedVia.ack}  restore ${r.learnedVia.restore}`);
     console.log(`  drains     ${r.drains} done, ${r.drainFailed} failed (old relay down), ${r.drainSkipped} skipped (client offline)${r.reciprocated ? `  reciprocated ${r.reciprocated}` : ""}`);
     console.log(`  stale pairs at end ${r.stalePairs}/${r.pairs}  (older than 7 d: ${r.stale7d})   relays up ${r.relaysUp}/${r.relays}  outages ${r.outages}  gone ${r.relaysGone}`);
   }
